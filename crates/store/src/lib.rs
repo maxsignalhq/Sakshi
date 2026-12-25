@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use directories::ProjectDirs;
 use sakshi_core::{redact_event, Event, SessionId};
 use sakshi_ipc::{encode_line, parse_line};
+use sha2::{Digest, Sha256};
 use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time};
 
 /// Environment variable that overrides where Sakshi keeps its data.
@@ -110,28 +111,177 @@ fn parse_stamp(stamp: &str) -> Option<OffsetDateTime> {
     Some(PrimitiveDateTime::new(date, time).assume_utc())
 }
 
+/// Field that carries a line's chain value. It is spliced on as the last
+/// member of each line: `,"chain":"<64 hex digits>"}`.
+const CHAIN_FIELD: &str = ",\"chain\":\"";
+
+/// Length of the whole chain suffix, closing brace included.
+const CHAIN_SUFFIX_LEN: usize = CHAIN_FIELD.len() + 64 + "\"}".len();
+
+/// The chain value of a line: SHA-256 over the previous chain value followed
+/// by the line's bytes without the chain field. The first line uses `""`.
+fn chain_value(previous: &str, payload: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(previous.as_bytes());
+    hasher.update(payload.as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// A line as written: the payload with the chain field in place of its
+/// closing brace.
+fn chained_line(payload: &str, chain: &str) -> String {
+    let body = payload.strip_suffix('}').unwrap_or(payload);
+    format!("{body}{CHAIN_FIELD}{chain}\"}}")
+}
+
+/// Split a line that ends in a chain field into its payload (the line as it
+/// was before the field was added) and its claimed chain value.
+fn split_chain(line: &str) -> Option<(String, &str)> {
+    let cut = line.len().checked_sub(CHAIN_SUFFIX_LEN)?;
+    let tail = line.get(cut..)?;
+    let chain = tail.strip_prefix(CHAIN_FIELD)?.strip_suffix("\"}")?;
+    let well_formed = chain.len() == 64 && chain.bytes().all(|b| b.is_ascii_hexdigit());
+    let body = line.get(..cut)?;
+    well_formed.then(|| (format!("{body}}}"), chain))
+}
+
+/// What checking a log's chain found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogIntegrity {
+    /// Every chained line checks out. `last_chain` is the chain value of the
+    /// final line: keep it somewhere else and compare later to spot a log that
+    /// has since lost lines from its end.
+    Verified {
+        /// How many lines carry a chain value.
+        chained_lines: usize,
+        /// The chain value of the final chained line.
+        last_chain: String,
+    },
+    /// No line carries a chain value: a log written before chains existed, or
+    /// one whose chain was removed. The two cannot be told apart.
+    NotChained {
+        /// Non-empty lines in the log.
+        lines: usize,
+    },
+    /// Line `line` (1-based) does not match the chain before it: it was edited,
+    /// removed or moved, or a line was added after the chain started.
+    Broken {
+        /// The first line that does not check out.
+        line: usize,
+    },
+}
+
+/// The outcome of reading a whole log: its integrity and the chain value a
+/// writer must continue from.
+struct Scan {
+    integrity: LogIntegrity,
+    chain: String,
+    ends_with_newline: bool,
+}
+
+/// Check the chain of the log at `path`. A missing file counts as empty.
+///
+/// A line that is not a complete protocol message is skipped rather than
+/// counted as tampering, because a crash can leave a partial line at the end
+/// of a log. Such a line is not covered by the chain.
+fn scan(path: &Path) -> io::Result<Scan> {
+    let data = match std::fs::read(path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    let ends_with_newline = data.is_empty() || data.ends_with(b"\n");
+    let mut chain = String::new();
+    let mut chained_lines = 0;
+    let mut lines = 0;
+    for (index, raw) in data.split(|byte| *byte == b'\n').enumerate() {
+        let text = String::from_utf8_lossy(raw);
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        lines += 1;
+        let number = index + 1;
+        let broken = |chain| Scan {
+            integrity: LogIntegrity::Broken { line: number },
+            chain,
+            ends_with_newline,
+        };
+        if let Some((payload, claimed)) = split_chain(text) {
+            if chain_value(&chain, &payload) != claimed {
+                return Ok(broken(chain));
+            }
+            chain = claimed.to_string();
+            chained_lines += 1;
+        } else if chained_lines > 0 && parse_line(text).is_ok() {
+            return Ok(broken(chain));
+        }
+    }
+    let integrity = if chained_lines == 0 {
+        LogIntegrity::NotChained { lines }
+    } else {
+        LogIntegrity::Verified {
+            chained_lines,
+            last_chain: chain.clone(),
+        }
+    };
+    Ok(Scan {
+        integrity,
+        chain,
+        ends_with_newline,
+    })
+}
+
+/// Check the chain of the log at `path`. See [`LogIntegrity`].
+pub fn verify_log(path: &Path) -> io::Result<LogIntegrity> {
+    Ok(scan(path)?.integrity)
+}
+
 /// An open, append-only log for one session.
 pub struct ActivityLog {
     file: File,
     path: PathBuf,
+    /// The chain value of the last line written, or of the last line already
+    /// in the file when the log is reopened.
+    chain: String,
 }
 
 impl ActivityLog {
     /// Create `<dir>/<start>-<session id>.jsonl`, creating `dir` if needed.
+    /// An existing file is continued, and its chain carries on from its last
+    /// line.
     pub fn create(dir: &Path, id: SessionId, started: OffsetDateTime) -> io::Result<Self> {
         create_private_dir_all(dir)?;
         let path = dir.join(format!("{}-{id}.jsonl", format_stamp(started)));
-        let file = open_private_append(&path)?;
-        Ok(Self { file, path })
+        let existing = scan(&path)?;
+        let mut file = open_private_append(&path)?;
+        if !existing.ends_with_newline {
+            // A crash left a partial line; keep it apart from the next event.
+            file.write_all(b"\n")?;
+        }
+        Ok(Self {
+            file,
+            path,
+            chain: existing.chain,
+        })
     }
 
     /// Append one event, with secrets masked (see [`redact_event`]). Flushed
     /// immediately so a crash loses nothing.
     pub fn append(&mut self, event: &Event) -> io::Result<()> {
-        let mut line = encode_line(&redact_event(event));
+        let payload = encode_line(&redact_event(event));
+        let chain = chain_value(&self.chain, &payload);
+        let mut line = chained_line(&payload, &chain);
         line.push('\n');
         self.file.write_all(line.as_bytes())?;
-        self.file.flush()
+        self.file.flush()?;
+        // Advance only once the line is on disk.
+        self.chain = chain;
+        Ok(())
     }
 
     /// The log file's path.
@@ -415,6 +565,196 @@ mod tests {
     fn a_missing_directory_has_no_logs() {
         let dir = Scratch::new("missing");
         assert!(list_logs(&dir.0).unwrap().is_empty());
+    }
+
+    /// Write `events` to a fresh log and return its path.
+    fn chained_log(dir: &Scratch, events: &[Event]) -> PathBuf {
+        let mut log = ActivityLog::create(&dir.0, SessionId(9), events[0].ts).unwrap();
+        for e in events {
+            log.append(e).unwrap();
+        }
+        log.path().to_path_buf()
+    }
+
+    fn three_events() -> Vec<Event> {
+        vec![msg(0, 9, "first"), msg(1, 9, "second"), msg(2, 9, "third")]
+    }
+
+    fn rewrite(path: &Path, change: impl Fn(&str) -> String) {
+        let text = std::fs::read_to_string(path).unwrap();
+        std::fs::write(path, change(&text)).unwrap();
+    }
+
+    #[test]
+    fn a_chained_log_verifies_and_reads_as_before() {
+        let dir = Scratch::new("chain-ok");
+        let events = three_events();
+        let path = chained_log(&dir, &events);
+        assert_eq!(read_events(&path).unwrap(), events);
+        match verify_log(&path).unwrap() {
+            LogIntegrity::Verified {
+                chained_lines,
+                last_chain,
+            } => {
+                assert_eq!(chained_lines, 3);
+                assert_eq!(last_chain.len(), 64);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_edited_middle_line_is_broken() {
+        let dir = Scratch::new("chain-edit-middle");
+        let path = chained_log(&dir, &three_events());
+        rewrite(&path, |t| t.replace("second", "SECOND"));
+        assert_eq!(verify_log(&path).unwrap(), LogIntegrity::Broken { line: 2 });
+    }
+
+    #[test]
+    fn an_edited_last_line_is_broken() {
+        let dir = Scratch::new("chain-edit-last");
+        let path = chained_log(&dir, &three_events());
+        rewrite(&path, |t| t.replace("third", "THIRD"));
+        assert_eq!(verify_log(&path).unwrap(), LogIntegrity::Broken { line: 3 });
+    }
+
+    #[test]
+    fn a_deleted_line_is_broken() {
+        let dir = Scratch::new("chain-delete");
+        let path = chained_log(&dir, &three_events());
+        rewrite(&path, |t| {
+            t.lines()
+                .enumerate()
+                .filter(|(i, _)| *i != 1)
+                .map(|(_, l)| format!("{l}\n"))
+                .collect()
+        });
+        assert_eq!(verify_log(&path).unwrap(), LogIntegrity::Broken { line: 2 });
+    }
+
+    #[test]
+    fn reordered_lines_are_broken() {
+        let dir = Scratch::new("chain-reorder");
+        let path = chained_log(&dir, &three_events());
+        rewrite(&path, |t| {
+            let mut lines: Vec<&str> = t.lines().collect();
+            lines.swap(0, 1);
+            lines.iter().map(|l| format!("{l}\n")).collect()
+        });
+        assert_eq!(verify_log(&path).unwrap(), LogIntegrity::Broken { line: 1 });
+    }
+
+    #[test]
+    fn a_line_added_after_the_chain_is_broken() {
+        let dir = Scratch::new("chain-insert");
+        let path = chained_log(&dir, &three_events());
+        let extra = encode_line(&msg(3, 9, "smuggled"));
+        rewrite(&path, |t| format!("{t}{extra}\n"));
+        assert_eq!(verify_log(&path).unwrap(), LogIntegrity::Broken { line: 4 });
+    }
+
+    #[test]
+    fn reopening_continues_the_chain() {
+        let dir = Scratch::new("chain-reopen");
+        let events = three_events();
+        let path = chained_log(&dir, &events[..2]);
+        let mut again = ActivityLog::create(&dir.0, SessionId(9), events[0].ts).unwrap();
+        again.append(&events[2]).unwrap();
+        assert_eq!(read_events(&path).unwrap(), events);
+        assert!(matches!(
+            verify_log(&path).unwrap(),
+            LogIntegrity::Verified {
+                chained_lines: 3,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn logs_from_before_chains_are_not_chained() {
+        let dir = Scratch::new("chain-old");
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("old.jsonl");
+        let text: String = three_events()
+            .iter()
+            .map(|e| format!("{}\n", encode_line(e)))
+            .collect();
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(
+            verify_log(&path).unwrap(),
+            LogIntegrity::NotChained { lines: 3 }
+        );
+        assert_eq!(read_events(&path).unwrap(), three_events());
+    }
+
+    #[test]
+    fn a_chain_started_on_an_old_log_verifies_from_its_first_chained_line() {
+        let dir = Scratch::new("chain-upgrade");
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("9-upgraded.jsonl");
+        std::fs::write(&path, format!("{}\n", encode_line(&msg(0, 9, "old")))).unwrap();
+        let mut log = ActivityLog::create(&dir.0, SessionId(9), msg(0, 9, "").ts).unwrap();
+        log.append(&msg(1, 9, "new")).unwrap();
+        assert_eq!(
+            verify_log(log.path()).unwrap(),
+            LogIntegrity::Verified {
+                chained_lines: 1,
+                last_chain: log.chain.clone(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_crash_mid_line_is_not_tampering() {
+        let dir = Scratch::new("chain-crash");
+        let events = three_events();
+        let path = chained_log(&dir, &events[..2]);
+        // A partial write: no newline, not a complete message.
+        let mut raw = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        raw.write_all(b"{\"v\":1,\"session_id\":\"9\",\"ty")
+            .unwrap();
+        drop(raw);
+        assert!(matches!(
+            verify_log(&path).unwrap(),
+            LogIntegrity::Verified {
+                chained_lines: 2,
+                ..
+            }
+        ));
+        // Resuming starts a fresh line and carries on the chain.
+        let mut again = ActivityLog::create(&dir.0, SessionId(9), events[0].ts).unwrap();
+        again.append(&events[2]).unwrap();
+        assert!(matches!(
+            verify_log(&path).unwrap(),
+            LogIntegrity::Verified {
+                chained_lines: 3,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_saved_last_chain_shows_lines_lost_from_the_end() {
+        let dir = Scratch::new("chain-truncate");
+        let path = chained_log(&dir, &three_events());
+        let LogIntegrity::Verified { last_chain, .. } = verify_log(&path).unwrap() else {
+            panic!("expected a verified log");
+        };
+        rewrite(&path, |t| {
+            t.lines().take(2).map(|l| format!("{l}\n")).collect()
+        });
+        // The shorter log still verifies, so only the saved value shows the loss.
+        let LogIntegrity::Verified {
+            last_chain: now, ..
+        } = verify_log(&path).unwrap()
+        else {
+            panic!("expected a verified log");
+        };
+        assert_ne!(now, last_chain);
     }
 
     #[test]

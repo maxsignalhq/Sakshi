@@ -1822,6 +1822,7 @@ dependencies = [
  "directories",
  "sakshi-core",
  "sakshi-ipc",
+ "sha2",
  "time",
  "tracing",
 ]

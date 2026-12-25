@@ -5,6 +5,14 @@ All notable changes to Sakshi. The format follows
 
 ## [Unreleased]
 
+### Added
+- Activity logs carry a hash chain: each line stores a SHA-256 over the previous
+  line and itself. `sakshi report` says whether the log is verified, was written
+  before chains existed, or breaks at a line. The JSON report gains a
+  `log_integrity` object (`status`, plus `chained_lines` and `last_chain`, or `lines`,
+  or `line`). This detects accidental and naive edits, not a determined one who can
+  rewrite the log. See PROTOCOL.md. Existing fields and log readers are unchanged.
+
 ## [1.0.0] - 2026-11-11
 
 Sakshi 1.0 has one job: answering "can I trust what my agent just did?". Nothing was

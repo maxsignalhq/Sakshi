@@ -70,6 +70,17 @@ Sakshi appends every event of a session, in this format, to
 therefore a valid stream of protocol messages. Readers skip lines they cannot
 parse, so logs written by a newer Sakshi still load.
 
+Each line also carries a `chain` field as its last member:
+`...,"chain":"<64 hex digits>"}`. It is the SHA-256 of the previous line's chain
+value followed by this line's bytes without the `chain` field (the first line uses
+an empty previous value). Readers ignore it, as they ignore any unknown field.
+`sakshi report` checks the chain and says whether the log is verified, was written
+before chains existed, or breaks at a line. This detects edits, deletions and
+reordering by accident or by a careless tool. It does not stop someone who can
+write to the log directory: they can recompute the chain. Removing lines from the
+end is only visible against a chain value kept elsewhere, which the JSON report
+includes as `last_chain`.
+
 ## Errors
 
 Malformed lines (bad JSON, wrong version, unknown type, missing fields, bad
