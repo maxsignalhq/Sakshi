@@ -121,6 +121,10 @@ sakshi report --format pr            # a short block to paste into a pull reques
 sakshi replay --speed 10             # replay the timeline at 10x
 ```
 
+Each log line is chained to the one before it, so a report shows whether the log
+still matches what was written. That catches accidental or careless edits; it does
+not stop someone who can write to the log directory.
+
 ### Your own rules
 
 Flag paths that matter in your codebase, or quiet ones that don't, with an optional `config.toml`:

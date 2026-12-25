@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use clap::ValueEnum;
 use sakshi_core::{timeline_line, Event, Report};
-use sakshi_store::{list_logs, read_events, LogInfo};
+use sakshi_store::{list_logs, read_events, verify_log, LogInfo, LogIntegrity};
 use serde_json::{json, Value};
 use time::format_description::well_known::Rfc3339;
 
@@ -112,17 +112,62 @@ pub fn report(dir: &Path, query: &str, format: Format, out: &mut dyn Write) -> R
     let Some(report) = Report::from_events(&events) else {
         bail!("{} has no events", log.path.display());
     };
+    let integrity =
+        verify_log(&log.path).with_context(|| format!("cannot read {}", log.path.display()))?;
     let text = match format {
-        Format::Md => report.to_markdown(),
+        Format::Md => {
+            let mut text = report.to_markdown();
+            text.push_str(&format!(
+                "\nLog integrity: {}.\n",
+                integrity_text(&integrity)
+            ));
+            text
+        }
         Format::Pr => report.to_pr_markdown(),
         Format::Json => {
-            let mut text = serde_json::to_string_pretty(&report_json(&report))
-                .context("cannot render JSON")?;
+            let mut value = report_json(&report);
+            value["log_integrity"] = integrity_json(&integrity);
+            let mut text = serde_json::to_string_pretty(&value).context("cannot render JSON")?;
             text.push('\n');
             text
         }
     };
     finish(out.write_all(text.as_bytes()))
+}
+
+/// Plain words for a log's integrity, for people reading a report.
+fn integrity_text(integrity: &LogIntegrity) -> String {
+    match integrity {
+        LogIntegrity::Verified {
+            chained_lines,
+            last_chain,
+        } => {
+            let short = last_chain.get(..12).unwrap_or(last_chain);
+            format!("verified, {chained_lines} lines chained, last chain {short}")
+        }
+        LogIntegrity::NotChained { lines } => format!(
+            "not chained, {lines} lines (written before chains existed, or the chain was removed)"
+        ),
+        LogIntegrity::Broken { line } => {
+            format!("broken at line {line}: it does not match the lines before it")
+        }
+    }
+}
+
+/// The `log_integrity` object of the JSON report.
+fn integrity_json(integrity: &LogIntegrity) -> Value {
+    match integrity {
+        LogIntegrity::Verified {
+            chained_lines,
+            last_chain,
+        } => json!({
+            "status": "verified",
+            "chained_lines": chained_lines,
+            "last_chain": last_chain,
+        }),
+        LogIntegrity::NotChained { lines } => json!({ "status": "not_chained", "lines": lines }),
+        LogIntegrity::Broken { line } => json!({ "status": "broken", "line": line }),
+    }
 }
 
 fn report_json(r: &Report) -> Value {
@@ -251,5 +296,26 @@ mod tests {
         assert_eq!(replay_pause(-3.0, 10.0), None);
         assert_eq!(replay_pause(10.0, 10.0), Some(Duration::from_secs(1)));
         assert_eq!(replay_pause(3600.0, 2.0), Some(MAX_REPLAY_PAUSE));
+    }
+
+    #[test]
+    fn log_integrity_has_a_json_status_and_plain_words() {
+        let verified = LogIntegrity::Verified {
+            chained_lines: 3,
+            last_chain: "ab".repeat(32),
+        };
+        assert_eq!(integrity_json(&verified)["status"], "verified");
+        assert_eq!(integrity_json(&verified)["chained_lines"], 3);
+        assert_eq!(integrity_json(&verified)["last_chain"], "ab".repeat(32));
+        assert!(integrity_text(&verified).starts_with("verified, 3 lines chained"));
+
+        let old = LogIntegrity::NotChained { lines: 2 };
+        assert_eq!(integrity_json(&old)["status"], "not_chained");
+        assert_eq!(integrity_json(&old)["lines"], 2);
+
+        let broken = LogIntegrity::Broken { line: 4 };
+        assert_eq!(integrity_json(&broken)["status"], "broken");
+        assert_eq!(integrity_json(&broken)["line"], 4);
+        assert!(integrity_text(&broken).contains("line 4"));
     }
 }

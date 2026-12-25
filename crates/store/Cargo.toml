@@ -8,6 +8,7 @@ repository.workspace = true
 [dependencies]
 directories = "6"
 sakshi-core = { path = "../core" }
+sha2 = "0.10"
 sakshi-ipc = { path = "../ipc" }
 time = "0.3"
 tracing = "0.1"
